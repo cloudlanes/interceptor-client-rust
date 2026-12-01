@@ -9,4 +9,5 @@
 pub const ION_ALPN: &str = "interceptor-ion/1";
 
 pub mod arrow;
+pub mod payload;
 pub mod retry;

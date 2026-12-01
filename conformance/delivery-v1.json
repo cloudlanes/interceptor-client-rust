@@ -1,0 +1,69 @@
+{
+  "bytes": 441545,
+  "deliveries": [
+    {
+      "body_size": 0,
+      "header": "e00100eaeec88183dec486710387bebe8744656c697665728a6c6f636b5f746f6b656e8c706172746974696f6e5f69648e8f73657175656e63655f6e756d6265728c6c6f636b65645f756e74696cee97818ade938bd68c21008d21018e69800fea8181808180c9",
+      "message_id": "m-0",
+      "partition": 0,
+      "sequence_number": 1
+    },
+    {
+      "body_size": 1,
+      "header": "e00100eaeec88183dec486710387bebe8744656c697665728a6c6f636b5f746f6b656e8c706172746974696f6e5f69648e8f73657175656e63655f6e756d6265728c6c6f636b65645f756e74696cee97818ade938bd68c21008d21028e69800fea8181808180c9",
+      "message_id": "m-1",
+      "partition": 0,
+      "sequence_number": 2
+    },
+    {
+      "body_size": 100,
+      "header": "e00100eaeec88183dec486710387bebe8744656c697665728a6c6f636b5f746f6b656e8c706172746974696f6e5f69648e8f73657175656e63655f6e756d6265728c6c6f636b65645f756e74696cee97818ade938bd68c21008d21038e69800fea8181808180c9",
+      "message_id": "m-2",
+      "partition": 0,
+      "sequence_number": 3
+    },
+    {
+      "body_size": 4095,
+      "header": "e00100eaeec88183dec486710387bebe8744656c697665728a6c6f636b5f746f6b656e8c706172746974696f6e5f69648e8f73657175656e63655f6e756d6265728c6c6f636b65645f756e74696cee97818ade938bd68c21008d21048e69800fea8181808180c9",
+      "message_id": "m-3",
+      "partition": 0,
+      "sequence_number": 4
+    },
+    {
+      "body_size": 4096,
+      "header": "e00100eaeec88183dec486710387bebe8744656c697665728a6c6f636b5f746f6b656e8c706172746974696f6e5f69648e8f73657175656e63655f6e756d6265728c6c6f636b65645f756e74696cee97818ade938bd68c21018d21058e69800fea8181808180c9",
+      "message_id": "m-4",
+      "partition": 1,
+      "sequence_number": 5
+    },
+    {
+      "body_size": 65536,
+      "header": "e00100eaeec88183dec486710387bebe8744656c697665728a6c6f636b5f746f6b656e8c706172746974696f6e5f69648e8f73657175656e63655f6e756d6265728c6c6f636b65645f756e74696cee97818ade938bd68c21018d21068e69800fea8181808180c9",
+      "message_id": "m-5",
+      "partition": 1,
+      "sequence_number": 6
+    },
+    {
+      "body_size": 65537,
+      "header": "e00100eaeec88183dec486710387bebe8744656c697665728a6c6f636b5f746f6b656e8c706172746974696f6e5f69648e8f73657175656e63655f6e756d6265728c6c6f636b65645f756e74696cee97818ade938bd68c21018d21078e69800fea8181808180c9",
+      "message_id": "m-6",
+      "partition": 1,
+      "sequence_number": 7
+    },
+    {
+      "body_size": 262144,
+      "header": "e00100eaeec88183dec486710387bebe8744656c697665728a6c6f636b5f746f6b656e8c706172746974696f6e5f69648e8f73657175656e63655f6e756d6265728c6c6f636b65645f756e74696cee97818ade938bd68c21018d21088e69800fea8181808180c9",
+      "message_id": "m-7",
+      "partition": 1,
+      "sequence_number": 8
+    }
+  ],
+  "description": "The server side of a receiver link as the server frames it (E13-T006): DeliveryOpened, then a Deliver header and a one-row message batch per delivery, then the end-of-stream marker. Byte j of delivery k's body is (k + j) mod 256. Layout: interceptor-docs/client-api/arrow-streams.md § Delivery vector.",
+  "file": "delivery-v1.bin",
+  "frames": 30,
+  "max_frame_size": 65536,
+  "opened": "e00100eaeea98183dea586710387be9f8e8e44656c69766572794f70656e6564876c696e6b5f696486637265646974e9818ad68b21018c2100",
+  "sha256": "619693ee14da3084f45ab51b50325ef619a45a2d6e224db2d2ac636682536842",
+  "stream_id": 1,
+  "version": 1
+}

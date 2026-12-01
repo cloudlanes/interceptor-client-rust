@@ -132,7 +132,7 @@ fn read_all(payloads: impl IntoIterator<Item = Bytes>) -> (Vec<u8>, Vec<(usize, 
     let mut pages = Vec::new();
     let mut rows = 0;
     for payload in payloads {
-        reader.push(payload).unwrap();
+        reader.push(&payload).unwrap();
         while let Some(batch) = reader.next_batch() {
             check_rows(&batch, rows);
             pages.push((rows, batch.num_rows()));
@@ -303,7 +303,7 @@ fn malformed_streams_are_refused() {
     ];
     for (case, bytes, at_push) in cases {
         let mut reader = BatchStreamReader::new();
-        let pushed = reader.push(Bytes::from(bytes));
+        let pushed = reader.push(&bytes);
         let error: BatchStreamError = if at_push {
             pushed.expect_err(case)
         } else {
@@ -313,14 +313,4 @@ fn malformed_streams_are_refused() {
         };
         assert_eq!(error.code(), "protocol.malformed_frame", "{case}");
     }
-}
-
-#[test]
-fn a_header_in_one_payload_is_not_copied() {
-    let stream = Bytes::from(vector_stream());
-    let mut reader = BatchStreamReader::new();
-    reader.push(stream.clone()).unwrap();
-    let header = reader.header().unwrap();
-    assert_eq!(header.as_ptr(), stream[4..].as_ptr());
-    assert!(reader.schema().is_some());
 }
