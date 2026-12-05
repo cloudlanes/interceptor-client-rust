@@ -2,24 +2,39 @@
 
 The official **Rust** client for [interceptor-server](https://github.com/cloudlanes/interceptor-server), speaking the native **ion** protocol: TCP + TLS 1.3, ALPN `interceptor-ion/1`, default port 5674.
 
-> **Status: scaffold.** This repository holds the project layout, CI and the conformance harness (E13-T002). The client API comes with E13-T011.
-
-The client follows the shared API specification (`interceptor-docs/client-api/v1.md`) in four modules: core messaging, management, pipelines and ad-hoc SQL. Each module has an idiomatic Rust shape.
+The client follows the shared API specification (`interceptor-docs/client-api/v1.md`) in four modules: core messaging, management, pipelines and ad-hoc SQL. Each module has an idiomatic Rust shape: `async fn` returning `Result<_, ClientError>`, `Receiver::deliveries() -> impl Stream`, and Arrow `RecordBatch` streams for query and pipeline results.
 
 | | |
 |---|---|
-| Minimum runtime | Rust stable (current and previous) |
-| TLS stack | `tokio` + `tokio-rustls` |
+| Minimum runtime | Rust stable, current and previous; the crate's floor is **Rust 1.88** (`rust-version`, edition 2024), on a Tokio runtime |
+| TLS stack | `tokio` + `tokio-rustls` 0.26 (rustls 0.23, `ring`), TLS 1.3 only |
 | Speaks | ion major 1 (`interceptor-ion/1`): every 0.x and 1.x release |
+| Zero copy | Message bodies are `bytes::Bytes` views of the memory the connection read them into; see [Zero-copy boundary](#zero-copy-boundary) |
+
+```rust
+use interceptor_client::{Client, ClientOptions, Credential, Message};
+
+let client = Client::new(
+    ClientOptions::new("ion://broker.example:5674", Credential::sas(token)).with_namespace("contoso-prod"),
+)?;
+client.sender("orders").send(Message::new("hello").with_message_id("order-1")).await?;
+let receiver = client.receiver("orders");
+for delivery in receiver.receive(10, Duration::from_secs(1)).await? {
+    receiver.complete(&delivery).await?;
+}
+let batches = client.queries().execute("SELECT count(*) FROM orders", Default::default()).await?.collect().await?;
+```
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `src/` | The `interceptor-client` crate |
+| `src/` | The `interceptor-client` crate (see [The client](#the-client-e13-t011)) |
+| `tests/` | Integration tests; `tests/support` is a fake ion server over TLS 1.3 with an in-memory broker |
+| `benches/client.rs` | Criterion benchmarks of the send and receive hot paths |
 | `conformance/conformance.rs` | The conformance harness (`cargo test --test conformance`) |
 | `conformance/certs.sh` | Test TLS material for the reference server (the same file in all six client repositories) |
-| `spike/` | The TLS-stack spike (E13-T004): the `tls_spike` example (`cargo run --release --example tls_spike`); `ion-rs` and `tokio-rustls` are dev-dependencies, so they stay out of the library. `spike/run.sh` runs it against the reference server; see below |
+| `spike/` | The TLS-stack spike (E13-T004): the `tls_spike` example (`cargo run --release --example tls_spike`). `spike/run.sh` runs it against the reference server; see below |
 | `.github/workflows/ci.yml` | CI: build and test, then the conformance suite |
 
 ## Building
@@ -32,7 +47,9 @@ cargo test
 
 Every `interceptor-client-*` repository runs the shared ion conformance corpus against a reference `interceptor-server`, started with this language's testcontainers tooling (clients.md § Shared conformance test suite). A client release is blocked if any vector fails for its ion major.
 
-Today the suite is empty. The harness starts the broker image, waits for `/readyz`, opens TLS 1.3 to port 5674 and requires the broker to negotiate `interceptor-ion/1`. It runs no vectors. The corpus comes with E10-T023 and the runner with E13-T009. Until then, the harness fails if it finds a vector in the corpus directory, so a populated corpus cannot pass unrun.
+The corpus is still empty. The harness starts the broker image, waits for `/readyz`, opens TLS 1.3 to port 5674 and requires the broker to negotiate `interceptor-ion/1`. It runs no vectors. The corpus comes with E10-T023 and the runner with E13-T009. Until then, the harness fails if it finds a vector in the corpus directory, so a populated corpus cannot pass unrun.
+
+`the_client_speaks_to_the_reference_server` runs this crate's `Client` against the same broker: a SAS token the broker's empty keyring refuses (`permanent.unauthorised`), then, when `INTERCEPTOR_TLS_DIR` holds `client.crt` / `client.key` (`spike/certs.sh`), mTLS authentication and management and delivery calls that the certificate's principal has no rights for. The broker's codes reach the application unchanged. An `ExecuteQuery`, which the broker does not serve before E10-T018, ends with `transient.timeout` after the operation timeout instead of hanging.
 
 Running it locally needs Docker:
 
@@ -106,7 +123,7 @@ Stream 1 is answered with `Error(permanent.unauthorised)`: the spike's mTLS prin
 
 ## Retry policy (E13-T007)
 
-`src/retry.rs`: `RetryPolicy::decide` implements the shared reconnect, retry and redirect policy (`interceptor-docs/client-api/retry-policy.md`). The function is pure: given an operation's retry class, its attempt (retries, consecutive redirects, a random `u32` for jitter) and what happened (a stream error, a connection error, a `Close`, or a lost connection), it returns the action (retry, surface or continue), the delay, and what happens to the connection (keep it, connect to an endpoint, connect through the Service, or close it). The client code that will apply these decisions arrives with the client itself.
+`src/retry.rs`: `RetryPolicy::decide` implements the shared reconnect, retry and redirect policy (`interceptor-docs/client-api/retry-policy.md`). The function is pure: given an operation's retry class, its attempt (retries, consecutive redirects, a random `u32` for jitter) and what happened (a stream error, a connection error, a `Close`, or a lost connection), it returns the action (retry, surface or continue), the delay, and what happens to the connection (keep it, connect to an endpoint, connect through the Service, or close it). `Client::run` (`src/client.rs`) applies the decisions to every operation of the client (E13-T011, below).
 
 - **Defaults:** `initialRetryDelay` 100 ms, `maxRetryDelay` 5 s, `maxRetries` unlimited for sends and 10 for every other call.
 - **Backoff:** exponential with equal jitter, in integers, so the same jitter gives the same delay in all six languages.
@@ -126,13 +143,153 @@ Stream 1 is answered with `Error(permanent.unauthorised)`: the spike's mTLS prin
 
 Message bodies reach the application as `bytes::Bytes` views of the memory they were read into from the connection (`interceptor-docs/client-api/arrow-streams.md` § Zero copy).
 
-- **In-place reads.** `BatchStreamReader` and `DeliveryStreamReader` (`src/arrow.rs`) hand out their buffers one part of a unit at a time: `read_buf(max)` is where the next stream bytes go, and `commit(n)` takes the `n` bytes read. The framing layer (E13-T011) reads each `DATA` payload from the TLS stream straight into them; `read_payload(&mut impl Read, len)` does that for a blocking reader. A body lands in a buffer of exactly the Arrow message's body length, 64-byte aligned, however many payloads it spans, and arrow-ipc's `read_record_batch` decodes over it without a copy. `push(&[u8])` copies a payload already in memory.
-- **Delivery streams.** `DeliveryStreamReader` yields `Unit::Header(Bytes)` (the Ion binary of `DeliveryOpened`, `Deliver`, …; decoding it belongs to the ion codec, E13-T011) and `Unit::Batch(RecordBatch)` in stream order, and applies dictionary replacements.
+- **In-place reads.** `BatchStreamReader` and `DeliveryStreamReader` (`src/arrow.rs`) hand out their buffers one part of a unit at a time: `read_buf(max)` is where the next stream bytes go, and `commit(n)` takes the `n` bytes read. The connection's reader (`src/connection.rs`, E13-T011) reads each `DATA` payload from the TLS stream straight into them; `read_payload(&mut impl Read, len)` does that for a blocking reader. A body lands in a buffer of exactly the Arrow message's body length, 64-byte aligned, however many payloads it spans, and arrow-ipc's `read_record_batch` decodes over it without a copy. `push(&[u8])` copies a payload already in memory.
+- **Delivery streams.** `DeliveryStreamReader` yields `Unit::Header(Bytes)` (the Ion binary of `DeliveryOpened`, `Deliver`, …, which `src/codec.rs` decodes) and `Unit::Batch(RecordBatch)` in stream order, and applies dictionary replacements.
 - **Bodies.** `payload::body(&batch, row) -> Option<Bytes>` (`src/payload.rs`) is a view of the batch's `body` value buffer: `Bytes::from_owner` over an Arrow `Buffer` slice. It keeps that memory alive after the batch is dropped.
 - **Boundary.** The bytes are copied once, by the read from the TLS stream into the reader's buffer; nothing copies them after that. Ion headers and Arrow metadata go into small buffers of their own.
 - **Vector:** `conformance/delivery-v1.bin` / `.json` is a receiver link's stream as interceptor-server frames it (`crates/ion/tests/delivery_vectors.rs`): `DeliveryOpened`, then eight `Deliver` headers each followed by a one-row message batch, with bodies of 0 B to 256 KiB, and a `partition` dictionary replaced half-way. Identical in all six repositories.
 - **Tests:** `tests/zero_copy.rs` reads the vector frame by frame from a `Read` that records every buffer it was asked to fill, checks every header and body, and checks that each body lies inside that memory. It also feeds the stream in chunks of 1 byte to 64 KiB + 5 and refuses cut and overlong streams.
 - **Allocation benchmark:** `tests/receive_allocations.rs` (`cargo test --test receive_allocations -- --nocapture`) counts bytes allocated per delivery with `dhat`, over 32 deliveries in 64 KiB payloads. Each delivery allocates its body size plus about 1.1 KiB (the batch's Arrow structures): 1.003 bytes per body byte at 256 KiB, 1.001 at 1 MiB. A body copy would double it.
+
+## The client (E13-T011)
+
+The full v1 API (`interceptor-docs/client-api/v1.md`), hand-written over the ion framing layer.
+
+| Module | Types | ion |
+|---|---|---|
+| Core messaging | `Sender` (`send`, `send_batch`, `schedule`, `cancel_scheduled`, `send_mandatory`, `send_with`), `Receiver` (`receive`, `deliveries`, `peek`, `complete`, `abandon`, `defer`, `deadletter`, `settle`, `receive_deferred`, `renew_lock`), `SessionReceiver` (the same plus `get_session_state`, `set_session_state`, `renew_session_lock`), `Transaction` (`Client::begin_transaction`, `commit`, `rollback`) | delivery and session streams; `BeginTx` / `CommitTx` / `RollbackTx` on the control stream |
+| Management | `Management`: `namespaces()`, `queues()`, `topics()`, `subscriptions()`, `rules()`, `access_policies()` (`create`, `get`, `update`, `delete`, `list`), `*_runtime_properties`, `purge_queue`, `purge_subscription`, `queue_sessions`, `subscription_sessions`, `trigger_rebalance` | one management stream per call |
+| Pipelines | `Pipelines`: `register`, `start`, `pause`, `resume`, `delete`, `list`, `get`, `watch` | control stream; `watch` on a server-initiated pipeline stream |
+| Ad-hoc SQL | `Queries`: `execute`, `explain` → `RecordBatchStream` (`Stream<Item = Result<RecordBatch>>`) | `ExecuteQuery`; batches on a server-initiated query stream |
+
+**Source layout.**
+
+| File | What |
+|---|---|
+| `src/wire.rs` | The 10-byte frame header, frame types, flags, stream kinds |
+| `src/codec.rs` | Typed Ion control frames (`Out` sent, `In` received), length-prefixed framing (`FrameBuffer`), and a bounded nesting pre-scan before `ion-rs` recurses |
+| `src/flow.rs` | Byte windows: `SendWindow` / `RecvWindow`, the server's grant rules |
+| `src/connection.rs` | One connection: TCP, TLS 1.3, handshake, authentication, the reader and writer tasks, routing to streams and control waiters |
+| `src/client.rs` | `Client`, `ClientOptions`, `TlsSettings`, the pool and the retry executor |
+| `src/sender.rs`, `src/receiver.rs`, `src/transaction.rs` | Core messaging |
+| `src/management.rs`, `src/pipelines.rs`, `src/queries.rs` | Management, pipelines, SQL |
+| `src/message.rs` | `Message`, `ReceivedMessage`, `PropertyValue`, `LockToken`, and the server's message schema (`to_batch`, `from_batch`) |
+| `src/ipc.rs` | `TransferEncoder`: a sender link's Arrow IPC stream as `DATA` payloads, large buffers sliced in place |
+| `src/telemetry.rs` | `client.*` spans, W3C propagation, the `MetricsSink` hook |
+| `src/auth.rs` | `Credential` (mTLS, SAS, JWT) and `TokenSource` |
+
+**Connections.**
+- `Client` is one principal (its `Credential`) and optionally one namespace. It keeps `pool_size` connections per endpoint (default 1); many calls share one connection, each on its own stream.
+- TLS 1.3 only, ALPN `interceptor-ion/1`, SNI = the endpoint's host, `expected_server_name` = the same. rustls keeps session tickets per server name, so a reconnect to the same pod resumes (`Client::resumed`). Early data is never sent.
+- **Reader task.** It reads frame headers and routes payloads. A delivery, session, query or pipeline stream's payload is read from the TLS stream straight into that stream's `arrow` reader. Control and management streams collect Ion frames. It answers `PING`, applies `WINDOW_UPDATE`, follows `Close` (the connection takes no new streams; the pool connects again, to the `Close`'s endpoint when it names one) and answers `AuthenticateChallenge` with a fresh token from the `TokenSource`.
+- **Writer task: a fair scheduler.**
+  - Every batch starts with all pending control frames.
+  - Then it takes one frame from each stream that has data and window, round robin.
+  - Frames are cut at min(the server's max frame size, the stream window, the connection window) with `Bytes::split_to`; `OPEN` goes on the first piece and `FIN` on the last.
+  - A batch is at most 64 frames and 256 KiB, written with `write_vectored`.
+- **Windows.**
+  - 1 MiB per stream and 16 MiB per connection each way, granted back with the server's rules.
+  - Bytes the reader consumes itself are granted at once.
+  - A query or pipeline batch is granted when the application takes it, so a slow consumer stalls only its stream.
+
+**Retry and redirect.** Every operation runs in `Client::run`, which applies `RetryPolicy::decide`:
+- A `Redirect`, or `transient.partition_moving` with an endpoint, reconnects there at once and sends again. The `Sender` or `Receiver` then stays on that endpoint ("sticky").
+- Other `transient.*` answers back off on the same connection.
+- A lost connection retries by the operation's class.
+- `protocol.*` closes the connection.
+- A connect failure gives up a redirect target for the bootstrap address.
+- Two timeouts end waits with `transient.timeout`, which the policy then handles:
+  - `connect_timeout` (10 s): connecting, and opening a link.
+  - `operation_timeout` (60 s): control requests, management calls, result streams.
+
+**Links.**
+- A `Sender` opens its delivery link on first use and again on a new connection.
+- Credit:
+  - `DeliveryOpened` / `Flow` set it.
+  - A `Flow` replaces the credit as of the transfer it follows, so messages sent since are taken off it.
+  - A transfer waits for credit.
+- A transfer is one `Transfer` header and one batch, enqueued back to back under the link's encoder lock.
+- `receive(count, wait)` grants `count` with `Flow`, then sets credit back to 0 when the wait ends. Deliveries already on their way are kept for the next call.
+- `deliveries(prefetch)` keeps a prefetch window open from a background task.
+- A lock token is valid on the link that delivered it. Settling after that link closed is `permanent.lock_lost`.
+- A transaction belongs to the connection that began it. Sends and settlements in it must use that connection.
+
+**Telemetry** (`interceptor-docs/client-api/telemetry.md`).
+- **Spans.** Each operation opens one `CLIENT` span through the global OpenTelemetry tracer provider:
+  - `client.connect` (`endpoint`, `resumed`)
+  - `client.send` (`entity`, `bytes`, `outcome`)
+  - `client.receive` (`entity`, `bytes`)
+  - `client.settle` (`entity`, `operation`, `outcome`)
+  - `client.watch_pipeline` (`pipeline_id`, `rows_consumed`)
+  - `client.execute_query` (`sql_hash`, `rows_consumed`, `duration`)
+  - `client.management.<rpc_in_snake_case>` (`rpc`, `outcome`)
+- **Propagation.** The span's W3C context goes into the frame that starts the operation: `ClientHandshake`, `Transfer`, `Request`, `ExecuteQuery`, `WatchPipeline`. `OpenDelivery`, `OpenSession`, `BeginTx` and `RegisterPipeline` carry the application's current context.
+- **Switching off.** `tracing: false` turns both off. With no SDK installed, they cost the no-op tracer.
+- **Metrics.** `MetricsSink` receives `interceptor_client_operations_total`, `_operation_duration_seconds`, `_bytes_total`, `_connections`, `_retries_total` and `_redirects_total`.
+- **Logs.** The client logs through `tracing` at `debug!` with `error.kind`. A token, body, property value or SQL text is never recorded.
+
+**Compression.** `SenderOptions::compression` / `ReceiverOptions::compression` ask for `lz4` or `zstd` on `OpenDelivery` / `OpenSession`.
+- arrow-ipc compresses the link's batches (`LZ4_FRAME`, `ZSTD`) and decompresses the server's.
+- It needs the default `compression` feature (`arrow-ipc/lz4`, `arrow-ipc/zstd`).
+
+### Zero-copy boundary
+
+| Direction | Where bytes are copied | Where they are not |
+|---|---|---|
+| Send, one message | Once, inside rustls, when the plaintext is encrypted into TLS records | The body `Bytes` becomes the Arrow values buffer (`Buffer::from(Bytes)`), and its `DATA` frames are slices of it (`ipc::TransferEncoder`, buffers of 4 KiB or more), handed to `write_vectored` |
+| Send, a batch of several messages | Additionally once into one contiguous Arrow values buffer, which Arrow requires | That buffer is then sliced into frames as above |
+| Receive | Once, by the read from the TLS stream (rustls's plaintext buffer → the reader's body buffer, 64-byte aligned, exactly the body's length) | arrow-ipc decodes the batch over that buffer; `ReceivedMessage::body()` / `payload::body` is a `Bytes` view of it that keeps it alive after the batch is dropped |
+| Query and pipeline results | As for receive | `RecordBatch`es share the buffers they were read into |
+| Control frames, Ion headers, IPC metadata, small Arrow buffers (< 4 KiB) | Copied into small buffers of their own | — |
+
+### Wire assumptions
+
+The client follows the server's frames exactly where interceptor-server serves an operation. `tests/codec.rs` checks every frame the client sends against the server's text-dump snapshot. Where the server does not serve an operation yet, the client follows the HLD and `client-api/v1.md`, and the owning server task fixes the wire:
+
+| Operation | What the client sends and expects | Owner |
+|---|---|---|
+| Sessions | `OpenSession { link_id, entity, namespace?, session_id?, max_wait_ms?, settlement_mode?, compression? }` → `SessionOpened { link_id, session_id, locked_until? }` (a `DeliveryOpened` is also accepted); `GetSessionState {}` → `SessionState { state? }` (a blob); `SetSessionState { state? }` → `SessionStateSet {}`; `RenewSessionLock {}` → `SessionLockRenewed { new_expiry }` | E10-T012 |
+| Pipelines | The `frame::pipeline` frames; `PipelineRegistered.restored` is read when present; `watch` waits for the `OpenPipelineStream` whose `pipeline_id` matches | E10-T017 |
+| SQL | `ExecuteQuery` with `options { memory_bytes, timeout_ms }`; `explain(sql)` is `ExecuteQuery` of `EXPLAIN <sql>`; failures are `Error { query_id }` or a `RESET` of the query stream | E10-T018 |
+| Rebalance | `Request { rpc: TriggerRebalance, body: { target, action, toPartitions } }` → `Response {}` | E05-T019 |
+| Compression | `compression` on the open frames; Arrow IPC buffer compression on the batches | E10-T022 |
+| Cancelling a result stream | Dropping a `RecordBatchStream` early sends `RESET permanent.cancelled` | E10-T018 |
+
+### Tests
+
+| File | What |
+|---|---|
+| `tests/feature_matrix.rs` | One test per row of the `clients.md` feature matrix, end to end over TLS 1.3 against the fake ion server in `tests/support`: messaging and settlement, the deliveries stream, sessions, session state and accept-next, transactions, scheduled sends, cancelling them, deferral, purge, management CRUD over all six resource kinds, pipelines, ad-hoc SQL, mTLS, SAS, JWT with a challenge refresh, TLS session resumption on reconnect, lz4 / zstd compression, mandatory topic sends |
+| `tests/connection.rs` | Redirects (sticky, counted), transient retries and permanent surfacing, protocol errors closing the connection, drains, a lost connection under a `once` operation, refused credentials, `PING`/`PONG`, a 3 MiB body through the flow-control windows, the handshake fields, pooling of 70 concurrent calls on one connection, the operation timeout |
+| `tests/telemetry.rs` | Every span name, kind, parent and attribute through an in-memory OpenTelemetry exporter; `trace_parent` in each frame equals the span's own id; nothing with `tracing: false` |
+| `tests/codec.rs` | The client's frames against interceptor-server's text-dump snapshot, every received frame decoded, a contract snapshot of the client's frames, and the message schema against the server-framed delivery vector |
+| `conformance/conformance.rs` | The live client test against the reference server (above) |
+| unit tests | The frame header against the server's wire contract, windows and grants (rstest, proptest), the writer's fair scheduling, splitting and vectored writes, the nesting pre-scan, framing across every split, endpoints, messages through Arrow IPC (proptest), zero-copy slicing, compression, JSON ↔ Ion bodies |
+
+`tests/support` is written independently of the client's codec. It parses frames from the wire and writes every Ion frame as Ion text.
+
+### Benchmarks
+
+`cargo bench --bench client` (Apple M-series, release):
+
+| Path | 256 B | 64 KiB | 1 MiB |
+|---|---|---|---|
+| `transfer`: `Transfer` header + message batch + IPC payloads | 22 µs | 22 µs | 23 µs |
+| `delivery`: `Deliver` header + IPC payloads → `ReceivedMessage` (`push`, a copying feed) | 12.5 µs | 15 µs | 41 µs |
+
+- A transfer's cost does not grow with the body, because the body is never copied.
+- The fixed cost is building the 19-column message batch (its property map and three dictionaries) and arrow-ipc's metadata.
+- `send_batch` pays it once per batch.
+
+**Not here.**
+
+| Item | Owner |
+|---|---|
+| Running the ion conformance corpus (none exists yet) | E10-T023, E13-T009 |
+| The server ends of sessions, pipelines, SQL, rebalance and compression | E10-T012, E10-T017, E10-T018, E05-T019, E10-T022 |
+| Requesting handshake capabilities and pinning the client major to the ion major | E13-T010 |
+| Publishing to crates.io (`publish = false` until the release gate) | E13-T009, E13-T010 |
+| Per-language idiom guide | E13-T003 |
 
 ## CI
 

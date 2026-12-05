@@ -1,12 +1,22 @@
 [package]
 name = "interceptor-client"
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "Rust client for interceptor-server over the ion protocol"
 license = "MIT"
 repository = "https://github.com/cloudlanes/interceptor-client-rust"
+readme = "README.md"
+keywords = ["messaging", "service-bus", "arrow", "ion", "broker"]
+categories = ["network-programming", "asynchronous"]
+include = ["src/**", "Cargo.toml", "README.md", "LICENSE", "SECURITY.md"]
+# Published by the release workflow once the conformance gate passes (E13-T009, E13-T010).
 publish = false
+
+[features]
+default = ["compression"]
+# Per-stream lz4 / zstd compression of Arrow IPC payloads (ion-protocol.md § Compression).
+compression = ["arrow-ipc/lz4", "arrow-ipc/zstd"]
 
 [dependencies]
 # Query and pipeline results as native record batches (E13-T005), the Arrow version the server uses.
@@ -15,18 +25,35 @@ arrow-buffer = "59"
 arrow-ipc = "59"
 arrow-schema = "59"
 bytes = "1.9"
+futures-core = "0.3"
+# Apache Ion control frames, the version the server uses.
+ion-rs = "1.1"
+# OpenTelemetry API only: spans go to whatever tracer provider the application installs.
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+# Management resource properties are JSON-shaped (the CRD spec form).
+serde_json = "1.0"
+# `sql_hash` on `client.execute_query` spans.
+sha2 = "0.11"
+thiserror = "2.0"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+tokio = { version = "1.47", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+tracing = "0.1"
+uuid = "1.11"
 
 [dev-dependencies]
-# The TLS-stack spike's Ion codec (E13-T004), the version the server uses.
-ion-rs = "1.1"
-# The shared retry-policy vectors (E13-T007).
-serde_json = "1.0"
+criterion = { version = "0.8", features = ["async_tokio"] }
 # Allocation benchmark of the receive path (E13-T006).
 dhat = "0.3"
-rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+futures = "0.3"
+insta = "1.49"
+opentelemetry_sdk = { version = "0.33", features = ["testing"] }
+proptest = "1.12"
+rcgen = "0.14"
+rstest = "0.27"
 testcontainers = { version = "0.28", features = ["http_wait_plain"] }
-tokio = { version = "1.47", features = ["io-util", "macros", "net", "rt-multi-thread"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+tokio = { version = "1.47", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util"] }
 
 [[example]]
 name = "tls_spike"
@@ -35,6 +62,10 @@ path = "spike/main.rs"
 [[test]]
 name = "conformance"
 path = "conformance/conformance.rs"
+
+[[bench]]
+name = "client"
+harness = false
 
 [lints.rust]
 missing_docs = "warn"

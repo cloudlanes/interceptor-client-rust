@@ -1,0 +1,38 @@
+---
+source: tests/codec.rs
+expression: dump
+---
+Authenticate::{kind: jwt, token: "<redacted>"}
+Flow::{link_id: 3, credit: 100}
+BeginTx::{namespace: "contoso-prod", trace_parent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", trace_state: "vendor=1"}
+CommitTx::{tx_id: 11}
+RollbackTx::{tx_id: 11}
+ExecuteQuery::{query_id: 5, sql: "SELECT * FROM orders LIMIT 10", options: {memory_bytes: 67108864, timeout_ms: 30000}, trace_parent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", trace_state: "vendor=1"}
+RegisterPipeline::{spec: {name: "hourly", sql: "SELECT count(*) FROM orders"}}
+StartPipeline::{id: "p-1"}
+PausePipeline::{id: "p-1"}
+ResumePipeline::{id: "p-1"}
+DeletePipeline::{id: "p-1"}
+GetPipeline::{id: "p-1"}
+ListPipelines::{namespace: "contoso-prod"}
+WatchPipeline::{id: "p-1"}
+OpenSession::{link_id: 4, entity: "orders", session_id: "customer-42"}
+Settle::{lock_token: {partition_id: 2, sequence_number: 1042}, outcome: {kind: deadlettered, reason: "MaxDeliveryCountExceeded"}, tx_id: 11}
+Settle::{lock_token: {partition_id: 2, sequence_number: 1043}, outcome: {kind: deferred, properties: {attempt: 3, blob: {{AQI=}}, cleared: null, correlation: uuid::"6f1c2a3e-4b5d-4e6f-8a9b-0c1d2e3f4a5b", due: 2026-10-03T04:00:00.000000000+00:00, ratio: 2.5e-1, retry: true, stage: "parked"}}}
+Settle::{lock_token: {partition_id: 2, sequence_number: 1044}, outcome: {kind: modified, delivery_failed: true, undeliverable_here: false, properties: {stage: "retry"}}}
+RenewLock::{lock_token: {partition_id: 2, sequence_number: 1042}}
+Peek::{count: 32, from: 42}
+ReceiveDeferred::{sequence_numbers: [41, 57]}
+CancelScheduled::{sequence_numbers: [1043]}
+Transfer::{delivery_id: 7, tx_id: 9, trace_parent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", trace_state: "vendor=1", mandatory: true}
+Request::{rpc: "CreateQueue", body: {name: "orders", properties: {maxDeliveryCount: 10}}, trace_parent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", trace_state: "vendor=1"}
+Close::{reason: "client closed"}
+GetSessionState::{}
+SetSessionState::{state: {{c3RlcC0y}}}
+SetSessionState::{}
+RenewSessionLock::{}
+OpenSession::{link_id: 5, entity: "support", namespace: "contoso", max_wait_ms: 5000, settlement_mode: receive_and_delete, compression: zstd}
+OpenDelivery::{link_id: 1, entity: "orders", role: sender}
+Settle::{lock_token: {partition_id: 0, sequence_number: 1}, outcome: {kind: accepted}}
+Authenticate::{kind: mtls, token: ""}
+Authenticate::{kind: sas, token: "<redacted>"}

@@ -504,10 +504,11 @@ impl BatchStreamReader {
 
     /// Moves the stream's one header out of the unit queue, which then holds only batches.
     fn take_header(&mut self) {
-        if self.header.is_none() && matches!(self.stream.units.front(), Some(Unit::Header(_))) {
-            if let Some(Unit::Header(header)) = self.stream.units.pop_front() {
-                self.header = Some(header);
-            }
+        if self.header.is_none()
+            && matches!(self.stream.units.front(), Some(Unit::Header(_)))
+            && let Some(Unit::Header(header)) = self.stream.units.pop_front()
+        {
+            self.header = Some(header);
         }
     }
 

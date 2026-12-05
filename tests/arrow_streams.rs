@@ -116,7 +116,7 @@ fn check_rows(batch: &RecordBatch, first: usize) {
         let i = first + row;
         assert_eq!(sequence.value(row), usize_of(i));
         assert_eq!(enqueued.value(row), EPOCH_NS + usize_of(i) * 1_000_000);
-        if i % 5 == 0 {
+        if i.is_multiple_of(5) {
             assert!(session.is_null(row));
         } else {
             assert_eq!(session.value(row), format!("session-{}", i % 100));
