@@ -32,7 +32,7 @@ let batches = client.queries().execute("SELECT count(*) FROM orders", Default::d
 | `src/` | The `interceptor-client` crate (see [The client](#the-client-e13-t011)) |
 | `tests/` | Integration tests; `tests/support` is a fake ion server over TLS 1.3 with an in-memory broker |
 | `benches/client.rs` | Criterion benchmarks of the send and receive hot paths |
-| `conformance/conformance.rs` | The conformance harness (`cargo test --test conformance`) |
+| `conformance/conformance.rs` | The conformance harness (`cargo test --test conformance`); `corpus.rs`, `pattern.rs`, `rows.rs` and `runner.rs` beside it are its corpus runner |
 | `conformance/certs.sh` | Test TLS material for the reference server (the same file in all six client repositories) |
 | `spike/` | The TLS-stack spike (E13-T004): the `tls_spike` example (`cargo run --release --example tls_spike`). `spike/run.sh` runs it against the reference server; see below |
 | `.github/workflows/ci.yml` | CI: build and test, then the conformance suite |
@@ -47,28 +47,45 @@ cargo test
 
 Every `interceptor-client-*` repository runs the shared ion conformance corpus against a reference `interceptor-server`, started with this language's testcontainers tooling (clients.md § Shared conformance test suite). A client release is blocked if any vector fails for its ion major.
 
-The corpus is still empty. The harness starts the broker image, waits for `/readyz`, opens TLS 1.3 to port 5674 and requires the broker to negotiate `interceptor-ion/1`. It runs no vectors. The corpus comes with E10-T023 and the runner with E13-T009. Until then, the harness fails if it finds a vector in the corpus directory, so a populated corpus cannot pass unrun.
+The corpus is `interceptor-docs/ion-conformance/v1/` (E10-T023). `reference_server_passes_the_corpus` starts the reference server image, waits for `/readyz`, requires it to negotiate `interceptor-ion/1`, and then runs every vector of `INTERCEPTOR_CONFORMANCE_CORPUS`, each on a fresh TLS 1.3 connection. It prints one line per vector and fails if any vector fails, naming the vector, the step and what arrived instead. A vector that does not read fails the suite too, so a corpus cannot pass unrun.
 
-`the_client_speaks_to_the_reference_server` runs this crate's `Client` against the same broker: a SAS token the broker's empty keyring refuses (`permanent.unauthorised`), then, when `INTERCEPTOR_TLS_DIR` holds `client.crt` / `client.key` (`spike/certs.sh`), mTLS authentication and management and delivery calls that the certificate's principal has no rights for. The broker's codes reach the application unchanged. An `ExecuteQuery`, which the broker does not serve before E10-T018, ends with `transient.timeout` after the operation timeout instead of hanging.
+The runner drives the client's own layers, not a second implementation of the protocol:
+
+| Vector part | Client layer |
+|---|---|
+| Wire frame headers, both ways | `wire::Header` |
+| The `authenticated` start | `codec::Out::ClientHandshake` / `Authenticate` through `codec::framed`; the answers read as `codec::In` |
+| Ion frames on control and management streams | `codec::FrameBuffer` |
+| Delivery and session streams | `arrow::DeliveryStreamReader`, `finish` at `FIN` |
+| Query and pipeline streams | `arrow::BatchStreamReader`, `finish` at `FIN` |
+| Every Ion frame the server sends | `codec::decode`: a frame the client cannot read fails the vector, before the frame is matched as Ion against the vector's pattern |
+| `send` rows | `Message`, `message::to_batch`, `ipc::TransferEncoder` |
+| `expect` rows | `message::from_batch` into `ReceivedMessage`, then as an Ion row |
+
+A vector's own `send` frames go out as the vector writes them, since many are wrong on purpose. Patterns, bindings and rows follow the corpus README; `pattern.rs` is the same matcher as interceptor-server's reference runner. The vector reader, matcher and row conversion have unit tests, which `cargo test` runs without Docker.
+
+`the_client_speaks_to_the_reference_server` runs this crate's `Client` against the same server and its fixture: a SAS token that is not one of the fixture's is refused (`permanent.unauthorised`); the full-rights token `conformance` creates a queue, sends, receives and completes a message; the listen-only token's send is refused (`permanent.unauthorised`). When `INTERCEPTOR_TLS_DIR` holds `client.crt` / `client.key` (`spike/certs.sh`), the client presents the certificate: the broker maps it to an `mtlsSubject:` principal, and the reference server, which has no mapping for it, refuses with `permanent.unauthorised`. An `ExecuteQuery`, which the server does not serve before E10-T018, ends with its code instead of hanging.
 
 Running it locally needs Docker:
 
 ```sh
 sh conformance/certs.sh /tmp/interceptor-tls
 export INTERCEPTOR_TLS_DIR=/tmp/interceptor-tls
-# optional: export INTERCEPTOR_SERVER_IMAGE=ghcr.io/cloudlanes/interceptor-broker:main
+export INTERCEPTOR_CONFORMANCE_CORPUS=../../interceptor-docs/ion-conformance/v1
+# the image, unless pulled: docker buildx build --target conformance --load \
+#   -t ghcr.io/cloudlanes/interceptor-conformance:main <interceptor-server checkout>
 cargo test --locked --test conformance -- --nocapture
 ```
 
 | Env | Meaning |
 |---|---|
 | `INTERCEPTOR_TLS_DIR` | `ca.crt`, `tls.crt`, `tls.key` from `conformance/certs.sh`. When unset, the suite skips. |
-| `INTERCEPTOR_SERVER_IMAGE` | The broker image. Default `ghcr.io/cloudlanes/interceptor-broker:main`. |
+| `INTERCEPTOR_SERVER_IMAGE` | The reference server image. Default `ghcr.io/cloudlanes/interceptor-conformance:main`, the image whose fixture the vectors need. |
 | `INTERCEPTOR_ION_ALPN` | The ion major under test. Default `interceptor-ion/1`. |
-| `INTERCEPTOR_CONFORMANCE_CORPUS` | The corpus directory for that major |
+| `INTERCEPTOR_CONFORMANCE_CORPUS` | The corpus directory for that major (`v1/`, holding `vectors/`), or the vectors directory itself. Unset or missing, no vectors run. |
 
-- **io_uring.** The broker needs io_uring, and Docker's default seccomp profile blocks it. So the harness starts the broker with `seccomp=unconfined`.
-- **SNI.** The harness sends SNI `ion.conformance.test`, which the test certificate covers along with `localhost` and `127.0.0.1`. The broker rejects connections without SNI.
+- **io_uring.** The server needs io_uring, and Docker's default seccomp profile blocks it. So the harness starts it with `seccomp=unconfined`.
+- **SNI.** The harness sends SNI `ion.conformance.test`, which the test certificate covers along with `localhost` and `127.0.0.1`. The server rejects connections without SNI.
 
 ## TLS-stack spike (E13-T004)
 
@@ -263,7 +280,7 @@ The client follows the server's frames exactly where interceptor-server serves a
 | `tests/connection.rs` | Redirects (sticky, counted), transient retries and permanent surfacing, protocol errors closing the connection, drains, a lost connection under a `once` operation, refused credentials, `PING`/`PONG`, a 3 MiB body through the flow-control windows, the handshake fields, pooling of 70 concurrent calls on one connection, the operation timeout |
 | `tests/telemetry.rs` | Every span name, kind, parent and attribute through an in-memory OpenTelemetry exporter; `trace_parent` in each frame equals the span's own id; nothing with `tracing: false` |
 | `tests/codec.rs` | The client's frames against interceptor-server's text-dump snapshot, every received frame decoded, a contract snapshot of the client's frames, and the message schema against the server-framed delivery vector |
-| `conformance/conformance.rs` | The live client test against the reference server (above) |
+| `conformance/conformance.rs` | The ion conformance corpus and the live client test against the reference server (above), and unit tests of the corpus runner |
 | unit tests | The frame header against the server's wire contract, windows and grants (rstest, proptest), the writer's fair scheduling, splitting and vectored writes, the nesting pre-scan, framing across every split, endpoints, messages through Arrow IPC (proptest), zero-copy slicing, compression, JSON ↔ Ion bodies |
 
 `tests/support` is written independently of the client's codec. It parses frames from the wire and writes every Ion frame as Ion text.
@@ -285,7 +302,7 @@ The client follows the server's frames exactly where interceptor-server serves a
 
 | Item | Owner |
 |---|---|
-| Running the ion conformance corpus (none exists yet) | E10-T023, E13-T009 |
+| Running the corpus in CI: the template checks out no corpus and pulls the broker image | E13-T009 |
 | The server ends of sessions, pipelines, SQL, rebalance and compression | E10-T012, E10-T017, E10-T018, E05-T019, E10-T022 |
 | Requesting handshake capabilities and pinning the client major to the ion major | E13-T010 |
 | Publishing to crates.io (`publish = false` until the release gate) | E13-T009, E13-T010 |
@@ -298,13 +315,13 @@ The client follows the server's frames exactly where interceptor-server serves a
 | Job | What fails it |
 |---|---|
 | `build` | Formatting, lint, build or unit tests, on the minimum runtime |
-| `conformance` | interceptor-server's reusable `client-conformance.yml` template. It sets up the toolchain, pulls the broker image from GHCR, writes test TLS material, and runs `cargo test --locked --test conformance -- --nocapture`. |
+| `conformance` | interceptor-server's reusable `client-conformance.yml` template. It sets up the toolchain, pulls the reference server image (`interceptor-conformance`, set by `server-image`) from GHCR, writes test TLS material, and runs `cargo test --locked --test conformance -- --nocapture`. |
 | `ci` | Any other job not passing. Make it the required status check on `main`. |
 
-The template and the broker image live in the private `interceptor-server` repository. Two settings make them reachable from here:
+The template and the reference server image live in the private `interceptor-server` repository. Two settings make them reachable from here:
 
 - interceptor-server's **Actions → Access** must be open to the organisation.
-- The `interceptor-broker` package must grant this repository read access (package settings → **Manage Actions access**).
+- The `interceptor-conformance` package must grant this repository read access (package settings → **Manage Actions access**).
 
 ## Security
 

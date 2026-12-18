@@ -4,18 +4,24 @@
 //!
 //! - `INTERCEPTOR_TLS_DIR`: `ca.crt`, `tls.crt`, `tls.key` from `conformance/certs.sh`. Unset, the
 //!   suite skips, so a plain `cargo test` needs no Docker.
-//! - `INTERCEPTOR_SERVER_IMAGE`: the broker image, `ghcr.io/cloudlanes/interceptor-broker:main` by
-//!   default.
+//! - `INTERCEPTOR_SERVER_IMAGE`: the reference server image,
+//!   `ghcr.io/cloudlanes/interceptor-conformance:main` by default.
 //! - `INTERCEPTOR_ION_ALPN`: the ion major under test, `interceptor-ion/1` by default.
-//! - `INTERCEPTOR_CONFORMANCE_CORPUS`: the corpus directory for that major.
+//! - `INTERCEPTOR_CONFORMANCE_CORPUS`: the corpus directory for that major (holding `vectors/`, or
+//!   the vectors themselves).
 //!
-//! The suite has no corpus yet: it starts the broker, checks that it negotiates ion over TLS 1.3,
-//! and runs no vectors. The corpus and its runner come with E10-T023 and E13-T009.
+//! `reference_server_passes_the_corpus` runs every vector of the corpus through the client's own
+//! wire, codec and Arrow layers ([`runner`]) and fails if any vector fails, naming each one.
 //!
-//! `the_client_speaks_to_the_reference_server` runs this crate's `Client` against the broker:
+//! `the_client_speaks_to_the_reference_server` runs this crate's `Client` against the server:
 //! TLS 1.3 with ALPN, the handshake, a refused SAS token, and, when `INTERCEPTOR_TLS_DIR` holds a
 //! client certificate (`spike/certs.sh`), mTLS with management and delivery calls that the
-//! principal has no rights for. The broker's codes reach the application unchanged.
+//! principal has no rights for. The server's codes reach the application unchanged.
+
+mod corpus;
+mod pattern;
+mod rows;
+mod runner;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -31,14 +37,14 @@ use testcontainers::{GenericImage, ImageExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-const DEFAULT_IMAGE: &str = "ghcr.io/cloudlanes/interceptor-broker:main";
+const DEFAULT_IMAGE: &str = "ghcr.io/cloudlanes/interceptor-conformance:main";
 const DEFAULT_ALPN: &str = "interceptor-ion/1";
 const SNI: &str = "ion.conformance.test";
 const ION_PORT: u16 = 5674;
 const ADMIN_PORT: u16 = 9101;
 
 /// Starts the reference server with the TLS material in `tls_dir`.
-async fn start_broker(tls_dir: &Path) -> testcontainers::ContainerAsync<GenericImage> {
+async fn start_server(tls_dir: &Path) -> testcontainers::ContainerAsync<GenericImage> {
     let image = std::env::var("INTERCEPTOR_SERVER_IMAGE").unwrap_or_else(|_| DEFAULT_IMAGE.into());
     let (name, tag) = image.rsplit_once(':').unwrap_or((&image, "latest"));
     GenericImage::new(name, tag)
@@ -63,26 +69,62 @@ async fn start_broker(tls_dir: &Path) -> testcontainers::ContainerAsync<GenericI
 }
 
 #[tokio::test]
-async fn reference_server_negotiates_ion_and_the_corpus_runs() {
+async fn reference_server_passes_the_corpus() {
     let Some(tls_dir) = std::env::var_os("INTERCEPTOR_TLS_DIR").map(PathBuf::from) else {
         eprintln!("INTERCEPTOR_TLS_DIR is unset: skipping the conformance suite");
         return;
     };
     let alpn = std::env::var("INTERCEPTOR_ION_ALPN").unwrap_or_else(|_| DEFAULT_ALPN.into());
-    let broker = start_broker(&tls_dir).await;
-
-    let host = broker.get_host().await.expect("container host").to_string();
-    let port = broker.get_host_port_ipv4(ION_PORT).await.expect("ion port");
-    let negotiated = handshake(&tls_dir, &host, port, &alpn).await;
-    assert_eq!(negotiated, alpn, "the broker negotiates {alpn}");
-
     let vectors = corpus_vectors();
-    assert!(
-        vectors.is_empty(),
-        "the corpus has {} vector(s) but this harness has no runner yet (E13-T009): {vectors:?}",
-        vectors.len()
+    let server = start_server(&tls_dir).await;
+
+    let host = server.get_host().await.expect("container host").to_string();
+    let port = server.get_host_port_ipv4(ION_PORT).await.expect("ion port");
+    let negotiated = handshake(&tls_dir, &host, port, &alpn).await;
+    assert_eq!(negotiated, alpn, "the server negotiates {alpn}");
+
+    let runner = runner::Runner {
+        host,
+        port,
+        sni: ServerName::try_from(SNI).expect("SNI name"),
+        tls: Arc::new(tls_config(&tls_dir, &alpn)),
+        wait: Duration::from_secs(10),
+    };
+    let mut failures = Vec::new();
+    for vector in &vectors {
+        match runner.run(vector).await {
+            Ok(()) => eprintln!(
+                "ok      {}{}",
+                vector.name,
+                vector
+                    .pending
+                    .as_ref()
+                    .map_or_else(String::new, |task| format!(" (pending {task})"))
+            ),
+            Err(failure) => {
+                eprintln!("FAILED  {failure}");
+                failures.push(failure.to_string());
+            }
+        }
+    }
+    eprintln!(
+        "conformance: {alpn}, {} vectors, {} passed, {} failed",
+        vectors.len(),
+        vectors.len() - failures.len(),
+        failures.len()
     );
-    eprintln!("conformance: {alpn} negotiated; 0 vectors run");
+    assert!(
+        failures.is_empty(),
+        "failed vectors:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// Every vector of the corpus reads; needs no server.
+#[test]
+fn the_corpus_reads() {
+    let vectors = corpus_vectors();
+    eprintln!("{} vectors read", vectors.len());
 }
 
 #[tokio::test]
@@ -97,14 +139,14 @@ async fn the_client_speaks_to_the_reference_server() {
         eprintln!("INTERCEPTOR_TLS_DIR is unset: skipping the live client test");
         return;
     };
-    let broker = start_broker(&tls_dir).await;
-    let host = broker.get_host().await.expect("container host").to_string();
+    let server = start_server(&tls_dir).await;
+    let host = server.get_host().await.expect("container host").to_string();
     let host = if host == "127.0.0.1" {
         "localhost".to_owned()
     } else {
         host
     };
-    let port = broker.get_host_port_ipv4(ION_PORT).await.expect("ion port");
+    let port = server.get_host_port_ipv4(ION_PORT).await.expect("ion port");
     let roots: Vec<_> = CertificateDer::pem_file_iter(tls_dir.join("ca.crt"))
         .expect("ca.crt")
         .map(|c| c.expect("a CA certificate"))
@@ -128,16 +170,41 @@ async fn the_client_speaks_to_the_reference_server() {
         options
     };
 
-    // The broker's SAS keyring is empty: any token is refused, with its code.
-    let refused = Client::new(options(
-        Credential::sas("SharedAccessSignature sr=x&sig=y&se=1&skn=z"),
-        None,
-    ))
-    .expect("a client")
-    .connect()
-    .await
-    .expect_err("an unknown SAS key is refused");
+    // A token that is not one of the fixture's is refused, with its code.
+    let refused = Client::new(options(Credential::sas("not-a-fixture-token"), None))
+        .expect("a client")
+        .connect()
+        .await
+        .expect_err("an unknown SAS token is refused");
     assert_eq!(refused.code(), "permanent.unauthorised", "{refused}");
+
+    // The fixture's full-rights token: management, send, receive and settle end to end.
+    let client =
+        Client::new(options(Credential::sas("conformance"), None).with_namespace("conformance"))
+            .expect("a client");
+    let principal = client
+        .connect()
+        .await
+        .expect("the fixture token authenticates");
+    assert_eq!(principal.as_deref(), Some("sasToken:conformance"));
+    round_trip(&client).await;
+    // ExecuteQuery is not served before E10-T018: the call ends with a code rather than hanging.
+    let query = client
+        .queries()
+        .execute("SELECT 1", QueryOptions::default())
+        .await;
+    let query_code = query.expect_err("not served").code().to_owned();
+
+    // The listen-only token: a send is refused, and the client maps the refusal.
+    let listener = Client::new(
+        options(Credential::sas("conformance-listen"), None).with_namespace("conformance"),
+    )
+    .expect("a client");
+    let sent = listener.sender("live-client").send(Message::new("x")).await;
+    assert_eq!(
+        sent.expect_err("no send right").code(),
+        "permanent.unauthorised"
+    );
 
     let (Ok(chain), Ok(key)) = (
         CertificateDer::pem_file_iter(tls_dir.join("client.crt")),
@@ -152,31 +219,52 @@ async fn the_client_speaks_to_the_reference_server() {
         Some((chain, std::sync::Arc::new(key))),
     ))
     .expect("a client");
-    let principal = client.connect().await.expect("mTLS authenticates");
-    assert!(principal.is_some_and(|p| p.starts_with("mtlsSubject:")));
-    // The principal holds no rights: the broker refuses, and the client maps the refusal.
-    let listed = client.management().namespaces().list(&()).await;
-    assert_eq!(
-        listed.expect_err("no rights").code(),
-        "permanent.unauthorised"
-    );
-    let sent = client.sender("orders").send(Message::new("x")).await;
-    let code = sent.expect_err("no rights").code().to_owned();
-    assert!(code.starts_with("permanent."), "{code}");
-    // ExecuteQuery is not served before E10-T018: the call times out rather than hanging.
-    let query = client
-        .queries()
-        .execute("SELECT 1", QueryOptions::default())
-        .await;
-    let code = query.expect_err("not served").code().to_owned();
+    // The TLS handshake presents the certificate. The broker maps it to an `mtlsSubject:`
+    // principal; a server without a mapping for it refuses with its code.
+    let mtls = match client.connect().await {
+        Ok(principal) => {
+            assert!(principal.is_some_and(|p| p.starts_with("mtlsSubject:")));
+            "principal ok".to_owned()
+        }
+        Err(refused) => {
+            assert_eq!(refused.code(), "permanent.unauthorised", "{refused}");
+            "refused".to_owned()
+        }
+    };
     eprintln!(
-        "live client: SAS refused, mTLS principal ok, management and send refused ({code} for SQL)"
+        "live client: unknown SAS refused, queue/send/receive/complete ok, listen-only send \
+         refused, mTLS {mtls} ({query_code} for SQL)"
     );
 }
 
-/// Opens TLS 1.3 to the broker with SNI [`SNI`], trusting only the test CA, and returns the
-/// negotiated ALPN protocol.
-async fn handshake(tls_dir: &Path, host: &str, port: u16, alpn: &str) -> String {
+/// Creates a queue, sends a message to it, receives it and completes it.
+async fn round_trip(client: &interceptor_client::Client) {
+    use interceptor_client::{Message, Queue};
+
+    let queue = Queue {
+        namespace: "conformance".into(),
+        name: "live-client".into(),
+        properties: serde_json::json!({}),
+    };
+    let created = client.management().queues().create(&queue).await;
+    assert_eq!(created.expect("CreateQueue").name, "live-client");
+    client
+        .sender("live-client")
+        .send(Message::new("hello").with_message_id("m-1"))
+        .await
+        .expect("send");
+    let receiver = client.receiver("live-client");
+    let deliveries = receiver
+        .receive(1, Duration::from_secs(2))
+        .await
+        .expect("receive");
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(&deliveries[0].body()[..], b"hello");
+    receiver.complete(&deliveries[0]).await.expect("complete");
+}
+
+/// TLS 1.3 trusting only the test CA, offering `alpn`.
+fn tls_config(tls_dir: &Path, alpn: &str) -> ClientConfig {
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_file_iter(tls_dir.join("ca.crt")).expect("ca.crt") {
         roots
@@ -190,31 +278,33 @@ async fn handshake(tls_dir: &Path, host: &str, port: u16, alpn: &str) -> String 
         .with_root_certificates(roots)
         .with_no_client_auth();
     config.alpn_protocols = vec![alpn.as_bytes().to_vec()];
+    config
+}
 
+/// Opens TLS 1.3 to the server with SNI [`SNI`], trusting only the test CA, and returns the
+/// negotiated ALPN protocol.
+async fn handshake(tls_dir: &Path, host: &str, port: u16, alpn: &str) -> String {
     let tcp = TcpStream::connect((host, port)).await.expect("TCP connect");
     let server = ServerName::try_from(SNI).expect("SNI name");
-    let tls = TlsConnector::from(Arc::new(config))
+    let tls = TlsConnector::from(Arc::new(tls_config(tls_dir, alpn)))
         .connect(server, tcp)
         .await
         .expect("TLS 1.3 handshake");
     let (_, session) = tls.get_ref();
     let protocol = session
         .alpn_protocol()
-        .expect("the broker selects an ALPN protocol");
+        .expect("the server selects an ALPN protocol");
     String::from_utf8(protocol.to_vec()).expect("a UTF-8 ALPN token")
 }
 
-/// The corpus files for the ion major under test; none when the directory is unset or empty.
-fn corpus_vectors() -> Vec<PathBuf> {
-    let Some(dir) = std::env::var_os("INTERCEPTOR_CONFORMANCE_CORPUS") else {
+/// The corpus vectors for the ion major under test; none when the directory is unset or holds
+/// none. A vector that does not read fails the suite.
+fn corpus_vectors() -> Vec<corpus::Vector> {
+    let Some(dir) = std::env::var_os("INTERCEPTOR_CONFORMANCE_CORPUS").map(PathBuf::from) else {
         return Vec::new();
     };
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    if !dir.is_dir() {
         return Vec::new();
-    };
-    entries
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .map(|e| e.path())
-        .collect()
+    }
+    corpus::load(&corpus::vectors_root(&dir)).expect("the corpus reads")
 }

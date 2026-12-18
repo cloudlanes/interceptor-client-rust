@@ -36,6 +36,8 @@ jobs:
       packages: read
     with:
       language: rust
+      # The reference server whose fixture the corpus and the live client test need (E10-T023).
+      server-image: ghcr.io/cloudlanes/interceptor-conformance:main
       command: cargo test --locked --test conformance -- --nocapture
 
   ci:
